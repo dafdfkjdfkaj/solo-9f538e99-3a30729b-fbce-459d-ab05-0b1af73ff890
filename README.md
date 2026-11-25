@@ -63,6 +63,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 - `POST /api/v1/sessions` → `POST /api/v1/sessions/{id}/step`：在 `/docs` 里真正一拍一拍点；
   `.../run` 一次跑完；`GET /api/v1/sessions/{id}` 看当前完整状态。
 - `POST /api/v1/whatif`：非严格破坏性复放（Examples 里有 3 个在途碰撞脚本）。
+- `POST /api/v1/ingress-stop`：**入口 IPv4 停供**——预算内求合规过滤表（trie 帕累托 DP，
+  不枚举地址），按生效拍对每个探测包 LPM 判留弃后复用同一状态机试跑，详见第 5b 节。
 - `GET /api/v1/examples`：取全部预置 JSON。
 - `GET /health`。
 
@@ -193,22 +195,113 @@ what-if 三种碰撞后果、HTTP 错误码，以及宽容输入（全局整数�
 
 ---
 
+## 5b. 入口停供（IPv4 过滤表改造 + 探测包留弃 + 换路试跑）
+
+值班员要在入口停掉一段 IPv4 业务：给出**原过滤表**（≤32 条 CIDR，动作仅 `permit`/`deny`，
+最长前缀匹配、未命中即丢弃）、**待停供 CIDR**、**新表生效拍**、**表位上限**与**改表预算**，
+以及每个新到探测包的**目的 IPv4 与到达拍**。服务回答：预算内是否存在一张合规新表；
+有解则给新表与增删清单并从生效拍起用新表，无解则明确报无解、整场沿用原表。
+
+### 接口与填参
+
+`POST /api/v1/ingress-stop`（`/docs` 里 Request body → Examples 有 4 个一键场景）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `drill` | 原演练配置（与 `/api/v1/plans` 同构：旧路/新路/表容/存量包/缓冲/期限）；探测到包改由 `probes` 给目的 IPv4 |
+| `ingress_rules` | 入口现有规则 `[{cidr, action}]`，最多 32 条，LPM、未命中 deny |
+| `stop_cidrs` | 待停供 CIDR（可多个，取并集） |
+| `effective_tick` | 新表生效拍；该拍及之后到达按新表，之前按原表 |
+| `slot_capacity` | 新表表位上限（**deny 项也占表位**） |
+| `edit_budget` | 改表预算：**增、删各 1 次；同前缀换动作 = 1 删 + 1 增 = 2 次** |
+| `probes` | `[{id?, destination_ip, arrival_tick}]`，到达拍不得重复 |
+
+### 求解怎么做（不逐个枚举地址）
+
+实现在 `app/ingress.py`，全程只在 **IPv4 二进制 trie** 上运算，复杂度只与前缀条数有关，
+与 2³² 个地址无关：
+
+1. 把原表前缀与停供前缀插入同一棵 trie，地址空间被切成一组互不重叠的**结构化区域**
+   （trie 叶节点 + 内部节点未建子树的 gap），每个区域内目标动作处处相同；
+2. 目标过滤函数 f*：停供并集内一律 `deny`，并集外与原表 LPM 逐地址一致；
+3. 对每个 trie 节点按“新表继承动作 inh（根默认 deny）”做 **(表位 slots, 改表 edits)
+   帕累托 DP**：要么在本节点发射一条规则（孩子以该动作为继承动作递归），要么不发射、
+   交给祖先规则覆盖；旧规则被新表遗弃时计 1 次删除，同前缀换动作计 2 次；
+4. 根前沿即覆盖全地址空间的全部候选表，按两项预算筛选，优先改表最少、再表位最少；
+   预算内没有点即无解，并回传理论最小表位/最少改表用于归因。
+
+**两层正确性核对**：`verify_structure` 用 trie 区域做结构化等价证明（区域地址数之和恰为
+2³²，不枚举地址）；`sample_verify` 再做数千个随机地址 + 每个前缀网络/广播地址的抽样复核。
+另在 `scripts/ingress_brute_check.py` 用**暴力穷举**（枚举候选前缀的不选/permit/deny 全组合）
+对照 DP 的可行性与帕累托最优，401 个小例全部一致。
+
+### 探测包与逐拍语义
+
+- 每个探测包按**到达拍当刻的入口表** LPM 判定：`admitted`（放行）或 `dropped`（丢弃）。
+- **被丢弃的包单列在 `dropped_packets`：不进入口缓冲、不计入送达目标**，也不进换路规划；
+  放行包才把到达拍喂给既有换路状态机（包 id 与 `probes` 原样对账）。
+- **演练前已在旧路的存量包（in-flight）不受过滤影响，继续演练**——复用同一套严格
+  逐拍状态机，"已在缓冲或在途的包继续演练"由既有机制保证。
+- 逐拍报告 `drill.ticks[].ingress_filter` 标注当拍用的是 old/new 表、是否切表拍、
+  该拍探测包的 LPM 判定。
+- 无解时 `ingress_status=infeasible`、`old_table_kept=true`，所有探测包一律按原表分类，
+  不产出任何改表动作。
+
+### 实测结果（本机 Python 3.11.2，uvicorn 实跑）
+
+主场景 `ingress_stop_ok`（原表 3 条含 deny/嵌套，停供 `10.2.0.0/20`，第 4 拍生效，5 个探测包）：
+
+```text
+新表 4/8 表位、改表 1/4 次（仅新增 10.2.0.0/20 deny）；结构化核对 OK（覆盖 2^32 地址）、抽样 OK
+P1 10.2.3.4     t2 原表 permit -> 放行（同段在生效前不受影响）
+P2 10.2.15.200  t4 新表 deny   -> 丢弃（不占缓冲、不计送达）
+P3 10.1.5.6     t5 新表 deny   -> 丢弃（原表本就 deny 的 /16）
+P4 192.168.1.1  t6 新表 permit -> 放行
+P5 8.8.8.8      t7 未命中      -> 丢弃（默认 deny）
+存量包 E01 在途继续，第 3 拍送达；换路演练第 9 拍达成；最终送达 [E01, P1, P4]
+```
+
+其余实测：零改动场景（停供区已在原表 deny 内，edits=0）、预算 0 无解且整场用原表、
+`/14` 大停供区跨三条旧规则（删两条 permit + 默认 deny 兜底）、`/32` 主机停供、
+32 条原规则 + 3 个停供 CIDR 求解耗时约 11.5 ms。复现：
+
+```bash
+python scripts/ingress_demo.py          # 功能演示 + 32 条规模压测
+python scripts/ingress_brute_check.py   # 暴力穷举对照（401 例）
+python -m pytest tests/test_ingress.py tests/test_ingress_api.py
+```
+
+### 入口停供的已知缺项 / 建模边界
+
+- 仅支持 **IPv4**（题面限定）；IPv6、端口/协议五元组过滤不在范围内。
+- 改表只给**最终增删清单**，没有把"每条规则在哪一拍下发"排进换路那套每拍一条操作的
+  时序里——题面把过滤表改造视为生效拍一次性切换；若现场要求过滤表改表也逐拍限量下发，
+  需要再建一套过滤表时序规划器。
+- 等价证明依赖"区域内无边界前缀则动作处处相同"的结构化论证，随机抽样只是辅助证据，
+  不替代证明；暴力穷举仅在 ≤12 个候选前缀的小空间可承受。
+- 停供 CIDR 之间、停供与原表之间允许任意重叠（这是重点测试的情形）；原表自身仍不允许
+  重复前缀（LPM 表不应有两条同前缀规则）。
+
+---
+
 ## 6. 目录结构
 
 ```text
 app/
-  domain.py     # 配置校验、紧凑状态、候选动作、严格逐拍状态机
-  planner.py    # 完备 DFS + 最早完成逐层求解 + 约束放松归因
-  runner.py     # 动作复放、逐拍表项/缓冲/跳报告、逐包轨迹
-  whatif.py     # 非严格破坏性脚本复放（在途碰撞实测）
-  sessions.py   # 内存逐拍会话
-  schemas.py    # Pydantic / OpenAPI 模型（中文说明）
-  examples.py   # /docs 一键示例与测试夹具
-  service.py    # 编排与报告组装
-  main.py       # FastAPI 路由
+  domain.py          # 配置校验、紧凑状态、候选动作、严格逐拍状态机
+  planner.py         # 完备 DFS + 最早完成逐层求解 + 约束放松归因
+  runner.py          # 动作复放、逐拍表项/缓冲/跳报告、逐包轨迹
+  whatif.py          # 非严格破坏性脚本复放（在途碰撞实测）
+  sessions.py        # 内存逐拍会话
+  schemas.py         # Pydantic / OpenAPI 模型（中文说明）
+  examples.py        # /docs 一键示例与测试夹具
+  service.py         # 换路编排与报告组装
+  ingress.py         # 入口停供：IPv4 trie + 帕累托 DP 求解器、结构化/抽样核对、LPM
+  ingress_service.py # 入口停供编排：过滤表求解 -> 探测包分类 -> 复用状态机试跑
+  main.py            # FastAPI 路由
 static/index.html
-tests/          # 24 个测试
-scripts/        # 场景核查、随机压测、交付前 HTTP 试跑脚本
+tests/               # 换路/API/在途 + 入口停供求解器与 HTTP 测试
+scripts/             # 场景核查、随机压测、交付前 HTTP 试跑、入口停供暴力核对/演示
 Dockerfile
 docker-compose.yml
 requirements.txt / requirements-dev.txt

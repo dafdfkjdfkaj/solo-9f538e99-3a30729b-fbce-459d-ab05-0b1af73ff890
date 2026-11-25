@@ -170,3 +170,126 @@ ALL_FIXTURES: dict[str, Any] = {
     "inflight_replace_blackhole": INFLIGHT_REPLACE_BLACKHOLE,
     "inflight_delete_whatif": INFLIGHT_DELETE_WHATIF,
 }
+
+
+# ---------------------------------------------------------------------------
+# 入口停供（IPv4 过滤表）预置场景
+# ---------------------------------------------------------------------------
+
+# 共用的换路演练骨架：入口 I 容量 2，旧路 I-S1-S2-E、新路 I-N1-S2-E，
+# 一个存量包 E01 在 S1；探测包通过 probes 显式给目的 IPv4。
+_INGRESS_DRILL: dict[str, Any] = {
+    "prefix": "203.0.113.0/24",
+    "old_path": ["I", "S1", "S2", "E"],
+    "new_path": ["I", "N1", "S2", "E"],
+    "table_capacities": {"I": 2, "S1": 1, "N1": 1, "S2": 1, "E": 1},
+    "existing_packets": [{"id": "E01", "switch": "S1"}],
+    "arrival_ticks": [],
+    "buffer_capacity": 3,
+    "deadline": 10,
+}
+
+# 1) 有解·主场景：原表 3 条规则（含一条 deny 与嵌套），停供一个 permit 区域内的 /20；
+#    生效拍 4，探测包横跨生效前后，且有一个包正打在停供网段上被丢。
+INGRESS_STOP_OK: dict[str, Any] = {
+    "drill": dict(_INGRESS_DRILL),
+    "ingress_rules": [
+        {"cidr": "10.0.0.0/8", "action": "permit"},
+        {"cidr": "10.1.0.0/16", "action": "deny"},
+        {"cidr": "192.168.0.0/16", "action": "permit"},
+    ],
+    "stop_cidrs": ["10.2.0.0/20"],
+    "effective_tick": 4,
+    "slot_capacity": 8,
+    "edit_budget": 4,
+    "probes": [
+        {"id": "P1", "destination_ip": "10.2.3.4", "arrival_tick": 2},
+        {"id": "P2", "destination_ip": "10.2.15.200", "arrival_tick": 4},
+        {"id": "P3", "destination_ip": "10.1.5.6", "arrival_tick": 5},
+        {"id": "P4", "destination_ip": "192.168.1.1", "arrival_tick": 6},
+        {"id": "P5", "destination_ip": "8.8.8.8", "arrival_tick": 7},
+    ],
+}
+
+# 2) 有解·重叠规则零改动：停供 CIDR 完全落在原表已 deny 的区域内，新表=旧表，0 次改表。
+INGRESS_STOP_ZERO_EDIT: dict[str, Any] = {
+    "drill": dict(_INGRESS_DRILL),
+    "ingress_rules": [
+        {"cidr": "10.0.0.0/8", "action": "permit"},
+        {"cidr": "10.1.0.0/16", "action": "deny"},
+    ],
+    "stop_cidrs": ["10.1.0.0/17"],
+    "effective_tick": 3,
+    "slot_capacity": 8,
+    "edit_budget": 4,
+    "probes": [
+        {"id": "P1", "destination_ip": "10.1.0.7", "arrival_tick": 1},
+        {"id": "P2", "destination_ip": "10.1.128.9", "arrival_tick": 3},
+        {"id": "P3", "destination_ip": "10.9.9.9", "arrival_tick": 4},
+    ],
+}
+
+# 3) 无解·改表预算被压到 0，但停供要求必须新增一条 deny；整场沿用原表。
+INGRESS_STOP_INFEASIBLE: dict[str, Any] = {
+    "drill": dict(_INGRESS_DRILL),
+    "ingress_rules": [
+        {"cidr": "10.0.0.0/8", "action": "permit"},
+    ],
+    "stop_cidrs": ["10.1.0.0/16"],
+    "effective_tick": 4,
+    "slot_capacity": 8,
+    "edit_budget": 0,
+    "probes": [
+        {"id": "P1", "destination_ip": "10.1.1.1", "arrival_tick": 2},
+        {"id": "P2", "destination_ip": "10.1.2.2", "arrival_tick": 5},
+        {"id": "P3", "destination_ip": "10.9.9.9", "arrival_tick": 6},
+    ],
+}
+
+# 4) 有解·大停供区跨多条旧规则 + 生效拍前后来包，验证“删旧 permit + 默认 deny 兜底”。
+INGRESS_STOP_BIG_RANGE: dict[str, Any] = {
+    "drill": dict(_INGRESS_DRILL),
+    "ingress_rules": [
+        {"cidr": "172.16.0.0/16", "action": "permit"},
+        {"cidr": "172.17.0.0/16", "action": "permit"},
+        {"cidr": "172.18.0.0/16", "action": "deny"},
+        {"cidr": "10.0.0.0/8", "action": "permit"},
+    ],
+    "stop_cidrs": ["172.16.0.0/14"],
+    "effective_tick": 5,
+    "slot_capacity": 8,
+    "edit_budget": 6,
+    "probes": [
+        {"id": "P1", "destination_ip": "172.16.0.1", "arrival_tick": 3},
+        {"id": "P2", "destination_ip": "172.17.9.9", "arrival_tick": 5},
+        {"id": "P3", "destination_ip": "172.19.0.1", "arrival_tick": 6},
+        {"id": "P4", "destination_ip": "10.1.1.1", "arrival_tick": 7},
+    ],
+}
+
+INGRESS_STOP_EXAMPLES: dict[str, dict[str, Any]] = {
+    "入口停供_有解_生效前后到包": {
+        "summary": "有解·停供 /20，生效拍 4，探测包横跨生效前后（含被丢包）",
+        "description": "原表 3 条（含 deny 与嵌套）；新表在预算内新增停供 deny，逐包按当拍表 LPM 判定。",
+        "value": INGRESS_STOP_OK,
+    },
+    "入口停供_有解_零改动": {
+        "summary": "有解·停供区已在原表 deny 内，新表=旧表，改表 0 次",
+        "value": INGRESS_STOP_ZERO_EDIT,
+    },
+    "入口停供_无解_预算0_原表照用": {
+        "summary": "无解·改表预算 0 但必须新增 deny，整场沿用原表",
+        "value": INGRESS_STOP_INFEASIBLE,
+    },
+    "入口停供_有解_大停供区跨多规则": {
+        "summary": "有解·停供 /14 跨三条旧规则，删 permit + 默认 deny 兜底",
+        "value": INGRESS_STOP_BIG_RANGE,
+    },
+}
+
+ALL_FIXTURES.update(
+    ingress_stop_ok=INGRESS_STOP_OK,
+    ingress_stop_zero_edit=INGRESS_STOP_ZERO_EDIT,
+    ingress_stop_infeasible=INGRESS_STOP_INFEASIBLE,
+    ingress_stop_big_range=INGRESS_STOP_BIG_RANGE,
+)

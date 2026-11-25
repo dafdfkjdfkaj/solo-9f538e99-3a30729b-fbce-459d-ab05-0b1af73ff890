@@ -158,14 +158,16 @@ def validate_raw_config(
 
     seen_ticks: set[int] = set()
     for t in arrival_ticks:
-        if not isinstance(t, int) or isinstance(t, bool):
+        # 兼容 {"id"?: str, "tick": int} 形式（入口停供用于透传探测包 id）
+        raw_tick = t["tick"] if isinstance(t, dict) else t
+        if not isinstance(raw_tick, int) or isinstance(raw_tick, bool):
             errors.append(f"到达时刻 {t!r} 不是整数拍")
             continue
-        if not (1 <= t <= MAX_TICKS):
-            errors.append(f"到达时刻 {t} 超出 1..{MAX_TICKS} 拍")
-        if t in seen_ticks:
-            errors.append(f"第 {t} 拍有多个包到达，但每拍最多到 1 个包")
-        seen_ticks.add(t)
+        if not (1 <= raw_tick <= MAX_TICKS):
+            errors.append(f"到达时刻 {raw_tick} 超出 1..{MAX_TICKS} 拍")
+        if raw_tick in seen_ticks:
+            errors.append(f"第 {raw_tick} 拍有多个包到达，但每拍最多到 1 个包")
+        seen_ticks.add(raw_tick)
 
     return errors
 
@@ -224,9 +226,17 @@ def build_static(
 
     arrivals: dict[int, int] = {}
     base = len(packets)
-    for j, t in enumerate(sorted(arrival_ticks)):
+    # arrival_ticks 兼容两种元素：纯整数拍点，或 {"id"?: str, "tick": int}。
+    # 入口停供用后者把探测包原始 id 透传到换路状态机，便于两层对账。
+    normalized_arrivals: list[tuple[int, str | None]] = []
+    for item in arrival_ticks:
+        if isinstance(item, dict):
+            normalized_arrivals.append((int(item["tick"]), item.get("id")))
+        else:
+            normalized_arrivals.append((int(item), None))
+    for j, (t, explicit_id) in enumerate(sorted(normalized_arrivals, key=lambda x: x[0])):
         idx = base + j
-        pid = unique_id(f"A{t}")
+        pid = unique_id(str(explicit_id) if explicit_id else f"A{t}")
         packets.append(
             PacketSpec(index=idx, pid=pid, kind="arrival", arrival_tick=t, init_pos=None)
         )

@@ -11,8 +11,9 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .domain import ConfigError
-from .examples import ALL_FIXTURES, PLAN_EXAMPLES, WHATIF_EXAMPLES
-from .schemas import DrillRequest, StepBody, WhatIfRequest
+from .examples import ALL_FIXTURES, PLAN_EXAMPLES, WHATIF_EXAMPLES, INGRESS_STOP_EXAMPLES
+from .ingress_service import run_ingress_stop
+from .schemas import DrillRequest, IngressStopRequest, StepBody, WhatIfRequest
 from .service import solve_and_report, static_from_request
 from .sessions import store
 from .whatif import run_whatif
@@ -180,6 +181,24 @@ def whatif(
         closed_ticks=req.closed_ticks,
         ticks=req.replay_ticks,
     )
+
+
+@app.post(
+    "/api/v1/ingress-stop",
+    tags=["ingress-stop"],
+    summary="入口停供：在表位/改表两项预算内求合规新表，并按生效拍对探测包 LPM 判留弃后试跑",
+)
+def ingress_stop(
+    req: IngressStopRequest = Body(..., openapi_examples=INGRESS_STOP_EXAMPLES),
+) -> dict[str, Any]:
+    """求解不逐个枚举地址：IPv4 trie 上做 (表位, 改表) 帕累托 DP。
+
+    - 有解：返回新表、增删清单（换动作按一删一增计），从 effective_tick 起用新表；
+    - 无解：ingress_status=infeasible、old_table_kept=true，整场用原表；
+    - 被 deny 的探测包在 dropped_packets 单列，不占缓冲、不计入送达目标；
+    - 演练前已在旧路的存量包继续演练，换路部分复用同一套严格逐拍状态机。
+    """
+    return run_ingress_stop(req)
 
 
 # --- 兼容性路径别名（不在 /docs 重复展示），方便脚本/判据按常见命名调用 ---

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from .domain import MAX_TICKS, MAX_SWITCHES
+from .ingress import MAX_OLD_RULES
 
 
 class PacketPositionIn(BaseModel):
@@ -161,3 +162,83 @@ class PlanAck(BaseModel):
     elapsed_ms: float | None = None
     plan_overview: list[dict[str, Any]] = Field(default_factory=list)
     diagnosis: dict[str, Any] | None = None
+
+
+# ---------------------------------------------------------------------------
+# 入口停供（IPv4 过滤表 + 换路演练）
+# ---------------------------------------------------------------------------
+
+
+class IngressRuleIn(BaseModel):
+    cidr: str = Field(..., description="IPv4 CIDR，如 10.0.0.0/8；仅支持 IPv4")
+    action: Literal["permit", "deny"] = Field(
+        ..., description="动作：permit 放行 / deny 丢弃；未命中任何规则也按丢弃处理"
+    )
+
+    model_config = {"json_schema_extra": {"example": {"cidr": "10.0.0.0/8", "action": "permit"}}}
+
+
+class ProbePacketIn(BaseModel):
+    id: str | None = Field(default=None, description="探测包编号，缺省为 P1、P2…")
+    destination_ip: str = Field(..., description="该探测包的目的 IPv4（点分十进制）")
+    arrival_tick: int = Field(
+        ..., ge=1, le=MAX_TICKS,
+        description=f"到达入口的拍点（1..{MAX_TICKS}），每拍最多 1 个探测包",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {"id": "P1", "destination_ip": "10.1.2.3", "arrival_tick": 2}
+        }
+    }
+
+
+class IngressStopRequest(BaseModel):
+    drill: DrillRequest = Field(
+        ...,
+        description=(
+            "原演练配置（与 /api/v1/plans 相同：旧路/新路/表容/存量包/到包拍/缓冲/期限）。"
+            "注意：探测到包改由 probes 显式给出目的 IPv4；drill.arrival_ticks 若填写会被忽略。"
+        ),
+    )
+    ingress_rules: list[IngressRuleIn] = Field(
+        ...,
+        description=f"入口现有过滤规则（最多 {MAX_OLD_RULES} 条 CIDR），动作仅 permit/deny，"
+                    "按最长前缀匹配，未命中即丢弃",
+    )
+    stop_cidrs: list[str] = Field(
+        ...,
+        min_length=1,
+        description="待停供的一个或多个 IPv4 CIDR（并集内全部地址在新表下必须丢弃）",
+    )
+    effective_tick: int = Field(
+        ..., ge=1, le=MAX_TICKS,
+        description=f"新过滤表生效拍：第该拍及之后到达的探测包按新表查表；之前按原表（1..{MAX_TICKS}）",
+    )
+    slot_capacity: int = Field(
+        ..., ge=0,
+        description="新表表位上限（条目数；deny 项同样占表位）",
+    )
+    edit_budget: int = Field(
+        ..., ge=0,
+        description="改表预算：增、删各算 1 次，同前缀换动作算一删一增（2 次）",
+    )
+    probes: list[ProbePacketIn] = Field(
+        ...,
+        min_length=1,
+        description="每个新到探测包的目的 IPv4 与到达拍；到达拍不得重复",
+    )
+
+    @field_validator("ingress_rules")
+    @classmethod
+    def _check_rule_count(cls, v: list[IngressRuleIn]) -> list[IngressRuleIn]:
+        if len(v) > MAX_OLD_RULES:
+            raise ValueError(f"入口现有规则最多 {MAX_OLD_RULES} 条 CIDR，收到 {len(v)} 条")
+        return v
+
+    @model_validator(mode="after")
+    def _check_probe_ticks(self) -> "IngressStopRequest":
+        ticks = [p.arrival_tick for p in self.probes]
+        if len(set(ticks)) != len(ticks):
+            raise ValueError("probes 中存在重复到达拍：每拍最多 1 个探测包")
+        return self
